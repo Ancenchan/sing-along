@@ -240,4 +240,5 @@ def get_audio(job_id: str):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000, threaded=True)
+    # 发布平台通过 PORT 指定监听端口（本地默认 8000）。
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")), threaded=True)

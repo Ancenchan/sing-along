@@ -87,6 +87,8 @@ body {
 .advanced { margin-bottom: 8px; }
 .advanced summary { font-size: 11px; color: var(--muted); cursor: pointer; margin-bottom: 6px; }
 .advanced .input { width: 100%; }
+.advanced .row .input { width: auto; flex: 1; min-width: 160px; }
+.field-label { display: block; font-size: 11px; color: var(--muted); margin: 8px 0 4px; }
 
 .or-row { margin-bottom: 0; flex-wrap: wrap; }
 .or { color: var(--muted); font-size: 12px; }

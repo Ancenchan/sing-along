@@ -8,7 +8,9 @@ import {
 import type { WorkerMessage } from './workers/analyze.worker'
 
 const API_KEY = 'sing-along.api-base'
-const apiBase = ref('')
+// 下载服务已部署并内置，打开页面即可直接用，无需再填任何地址。
+const DEFAULT_API_BASE = 'https://a15069d8b83045602.app.workbuddy.host/?sharecode=YYELTSOAV5'
+const apiBase = ref(DEFAULT_API_BASE)
 const url = ref('')
 const cookies = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -44,7 +46,7 @@ const rangeLabel = computed(() => {
 const followMeanLabel = computed(() => (meanMidi.value != null ? midiToNoteName(meanMidi.value) : '—'))
 
 onMounted(() => {
-  apiBase.value = localStorage.getItem(API_KEY) || ''
+  apiBase.value = localStorage.getItem(API_KEY) || DEFAULT_API_BASE
 })
 onBeforeUnmount(() => {
   worker?.terminate()
@@ -53,14 +55,37 @@ onBeforeUnmount(() => {
 })
 
 function saveApiBase() {
-  const v = apiBase.value.trim().replace(/\/+$/, '')
+  const v = apiBase.value.trim()
+  if (!v) {
+    apiBase.value = DEFAULT_API_BASE
+    localStorage.removeItem(API_KEY)
+    hint.value = '已恢复内置下载服务'
+    return
+  }
   apiBase.value = v
   localStorage.setItem(API_KEY, v)
-  hint.value = v ? `下载服务地址已保存：${v}` : '已清空，仅能使用本地文件'
+  hint.value = '下载服务地址已保存'
 }
 
-function normalizeBase(): string {
-  return apiBase.value.trim().replace(/\/+$/, '')
+/** 把内置地址（可能带 ?sharecode=）拆成 origin + sharecode，并给每个请求都带上凭据参数 */
+function apiConfig(): { origin: string; sharecode: string } {
+  const raw = (apiBase.value || DEFAULT_API_BASE).trim()
+  try {
+    const u = new URL(raw)
+    const sharecode = u.searchParams.get('sharecode') || ''
+    u.search = ''
+    u.hash = ''
+    return { origin: u.toString().replace(/\/+$/, ''), sharecode }
+  } catch {
+    return { origin: raw.replace(/\/+$/, ''), sharecode: '' }
+  }
+}
+
+function apiUrl(path: string): string {
+  const { origin, sharecode } = apiConfig()
+  return sharecode
+    ? `${origin}${path}?sharecode=${encodeURIComponent(sharecode)}`
+    : `${origin}${path}`
 }
 
 async function fetchAudioBlob(blob: Blob) {
@@ -132,14 +157,12 @@ function loadAudio(blob: Blob, title: string) {
 async function onFetch() {
   error.value = ''
   hint.value = ''
-  const base = normalizeBase()
-  if (!base) { error.value = '请先填写下载服务地址（Render 部署后的网址），或改用本地文件。'; return }
   if (!url.value.trim()) { error.value = '请粘贴 B 站视频链接。'; return }
   busy.value = true
   progress.value = 0.02
   progressText.value = '正在请求下载服务…'
   try {
-    const res = await fetch(`${base}/api/fetch`, {
+    const res = await fetch(apiUrl('/api/fetch'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: url.value.trim(), cookies: cookies.value.trim() }),
@@ -153,7 +176,7 @@ async function onFetch() {
     let title = '未命名音频'
     for (let i = 0; i < 300; i++) {
       await new Promise((r) => setTimeout(r, 800))
-      const jr = await fetch(`${base}/api/job/${jobId}`)
+      const jr = await fetch(apiUrl(`/api/job/${jobId}`))
       const job = await jr.json()
       if (job.status === 'error') throw new Error(job.error || job.message || '下载失败')
       progress.value = Math.min(0.55, (job.progress || 0) / 200)
@@ -163,7 +186,7 @@ async function onFetch() {
     }
 
     progressText.value = '正在取回音频…'
-    const ar = await fetch(`${base}/api/audio/${jobId}`)
+    const ar = await fetch(apiUrl(`/api/audio/${jobId}`))
     if (!ar.ok) throw new Error(`取回音频失败（${ar.status}）`)
     const blob = await ar.blob()
     progress.value = 0.6
@@ -171,7 +194,6 @@ async function onFetch() {
     const { pcm, sampleRate, duration } = await loadAudio(blob, title)
     progressText.value = '正在识别音高…'
     runAnalysis(pcm, sampleRate, duration)
-    saveApiBase()
   } catch (err) {
     busy.value = false
     error.value = err instanceof Error ? err.message : String(err)
@@ -266,18 +288,20 @@ const ZOOMS = [1, 2, 4, 8]
     <section class="panel">
       <div class="panel-title">第一步 · 获取音乐并识别音高</div>
       <div class="row">
-        <input v-model="apiBase" class="input" type="text" placeholder="下载服务地址（Render 网址，如 https://xxx.onrender.com）" @change="saveApiBase" />
-        <button class="btn ghost" type="button" @click="saveApiBase">保存</button>
-      </div>
-      <div class="row">
         <input v-model="url" class="input" type="text" placeholder="粘贴 B 站视频链接（BV / av / b23.tv）" @keyup.enter="onFetch" />
         <button class="btn primary" type="button" :disabled="busy" @click="onFetch">
           {{ busy ? '处理中…' : '获取并分析' }}
         </button>
       </div>
       <details class="advanced">
-        <summary>高级：B 站 SESSDATA（选填，下载受限时填）</summary>
+        <summary>高级设置（一般无需填写）</summary>
+        <label class="field-label">B 站 SESSDATA（选填，下载受限时填）</label>
         <input v-model="cookies" class="input" type="password" placeholder="只粘贴 SESSDATA 的值" />
+        <label class="field-label">下载服务地址（已内置，留空恢复默认）</label>
+        <div class="row">
+          <input v-model="apiBase" class="input" type="text" placeholder="已内置下载服务" />
+          <button class="btn ghost" type="button" @click="saveApiBase">保存</button>
+        </div>
       </details>
       <div class="row or-row">
         <span class="or">或</span>
@@ -335,6 +359,6 @@ const ZOOMS = [1, 2, 4, 8]
       </section>
     </template>
 
-    <footer class="foot">识别与跟唱全部在浏览器完成 · 下载服务只负责取音频 · 零模型零依赖安装</footer>
+    <footer class="foot">下载服务已内置 · 识别与跟唱全部在浏览器完成 · 零模型零依赖安装</footer>
   </div>
 </template>
