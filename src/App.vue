@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import PitchRoll from './components/PitchRoll.vue'
-import { useFollowSing } from './composables/useFollowSing'
-import {
-  midiToNoteName, notesToCsv, type AnalysisResult,
-} from './audio/notes'
+/**
+ * 默认就是一台普通的实时测音高仪（与 sing 一致）。
+ * 可选的「添加歌曲」入口：分析出的 MIDI 音符块只作为图表背景叠上去，
+ * 麦克风曲线照常画在前景，不需要走任何步骤流程。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import PitchChart from './components/PitchChart.vue'
+import NoteScale from './components/NoteScale.vue'
+import StatsBar from './components/StatsBar.vue'
+import { usePitchSession } from './composables/usePitchSession'
+import { midiToNoteName, notesToCsv, type AnalysisResult } from './audio/notes'
+import { rowPositionForMidi, SCALE_ROW_COUNT, SCALE_ROW_HEIGHT } from './audio/scale'
+import { playNote, stopPlayback } from './audio/tonePlayer'
 import type { WorkerMessage } from './workers/analyze.worker'
 
 const API_KEY = 'sing-along.api-base'
@@ -16,6 +23,7 @@ const cookies = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const audioEl = ref<HTMLAudioElement | null>(null)
 
+const songOpen = ref(false)
 const busy = ref(false)
 const progress = ref(0)
 const progressText = ref('')
@@ -24,35 +32,96 @@ const hint = ref('')
 
 const result = ref<AnalysisResult | null>(null)
 const songTitle = ref('')
-const zoom = ref(1)
-const playhead = ref(0)
-const followVersion = ref(0)
 const withPlayback = ref(false)
 const audioObjectUrl = ref('')
+const playhead = ref(0)
 
-const { points, active, error: micError, meanMidi, start: startMic, stop: stopMic, clear: clearMic } = useFollowSing()
+const {
+  state, errorMessage, currentMidi, durationSec, minMidi, maxMidi,
+  samples, sampleVersion, wavBlob, isRecording, statusText,
+  setTimeProvider, reset, toggle, downloadWav,
+} = usePitchSession()
+
+const playingMidi = ref<number | null>(null)
+let activePlayId = 0
 
 let worker: Worker | null = null
 let raf = 0
-let singStartAt = 0
 
-const hasResult = computed(() => result.value != null)
+const hasSong = computed(() => result.value != null)
+// 刚加载歌曲还没开唱时，先铺开整首歌的 MIDI 背景；一开唱就拉近到滚动窗口
+const overview = computed(() => hasSong.value && !isRecording.value && !withPlayback.value)
+const noteName = computed(() => (currentMidi.value === null ? '--' : midiToNoteName(currentMidi.value)))
 const meanLabel = computed(() => (result.value?.meanMidi != null ? midiToNoteName(result.value.meanMidi) : '—'))
 const rangeLabel = computed(() => {
   const r = result.value
   if (!r || r.lowestMidi == null || r.highestMidi == null) return '—'
   return `${midiToNoteName(r.lowestMidi)} → ${midiToNoteName(r.highestMidi)}`
 })
-const followMeanLabel = computed(() => (meanMidi.value != null ? midiToNoteName(meanMidi.value) : '—'))
+const buttonText = computed(() => {
+  switch (state.value) {
+    case 'recording': return '停止录音'
+    case 'stopped': return '重新录音'
+    case 'requesting': return '请求中…'
+    default: return '开始录音'
+  }
+})
+
+const chartInnerHeight = `${SCALE_ROW_COUNT * SCALE_ROW_HEIGHT}px`
+const chartScroll = ref<HTMLDivElement | null>(null)
 
 onMounted(() => {
   apiBase.value = localStorage.getItem(API_KEY) || DEFAULT_API_BASE
+  const box = chartScroll.value
+  if (box) box.scrollTop = (box.scrollHeight - box.clientHeight) / 2
+  raf = requestAnimationFrame(tick)
 })
 onBeforeUnmount(() => {
   worker?.terminate()
   if (raf) cancelAnimationFrame(raf)
   if (audioObjectUrl.value) URL.revokeObjectURL(audioObjectUrl.value)
 })
+
+// 视野跟随：当前音移出可视区中部时滚到中间
+watch([currentMidi, playingMidi], () => {
+  const box = chartScroll.value
+  if (!box) return
+  const midi = currentMidi.value ?? playingMidi.value
+  if (midi === null) return
+  const y = (rowPositionForMidi(midi) + 0.5) * SCALE_ROW_HEIGHT
+  const padding = box.clientHeight * 0.2
+  if (y < box.scrollTop + padding || y > box.scrollTop + box.clientHeight - padding) {
+    box.scrollTop = y - box.clientHeight / 2
+  }
+})
+
+/** 曲线时间戳对齐到原曲播放进度（仅在跟唱播放原曲时） */
+function syncTimeProvider() {
+  setTimeProvider(withPlayback.value && hasSong.value
+    ? () => audioEl.value?.currentTime ?? 0
+    : null)
+}
+watch(withPlayback, syncTimeProvider)
+
+function tick() {
+  const el = audioEl.value
+  const v = el && !el.paused ? el.currentTime : durationSec.value
+  // 节流：避免每帧都触发图表重绘
+  if (Math.abs(v - playhead.value) > 0.05) playhead.value = v
+  raf = requestAnimationFrame(tick)
+}
+
+function onSelectNote(midi: number) {
+  stopPlayback()
+  try {
+    activePlayId = playNote(midi, (endedId) => {
+      if (endedId === activePlayId) playingMidi.value = null
+    })
+    playingMidi.value = midi
+  } catch {
+    playingMidi.value = null
+  }
+}
 
 function saveApiBase() {
   const v = apiBase.value.trim()
@@ -98,7 +167,6 @@ async function fetchAudioBlob(blob: Blob) {
   } finally {
     if (ctx.state !== 'closed') void ctx.close()
   }
-  // 混成单声道 PCM
   const len = audioBuffer.length
   const mono = new Float32Array(len)
   const channels = audioBuffer.numberOfChannels
@@ -122,6 +190,9 @@ function runAnalysis(pcm: Float32Array, sampleRate: number, duration: number) {
       busy.value = false
       progress.value = 1
       progressText.value = `识别完成：${msg.result.notes.length} 个音符块`
+      songOpen.value = false
+      hint.value = `已加载「${songTitle.value}」，MIDI 音符块已作为背景显示在图表上`
+      syncTimeProvider()
       worker?.terminate()
       worker = null
     } else {
@@ -139,13 +210,12 @@ function runAnalysis(pcm: Float32Array, sampleRate: number, duration: number) {
   worker.postMessage(req, [pcm.buffer])
 }
 
-/** 把音频 Blob 挂到 <audio> 供播放，同时启动识别 */
+/** 把音频 Blob 挂到 <audio> 供试听，同时启动识别 */
 function loadAudio(blob: Blob, title: string) {
   if (audioObjectUrl.value) URL.revokeObjectURL(audioObjectUrl.value)
   audioObjectUrl.value = URL.createObjectURL(blob)
   songTitle.value = title
   result.value = null
-  clearMic()
   playhead.value = 0
   if (audioEl.value) {
     audioEl.value.src = audioObjectUrl.value
@@ -172,7 +242,6 @@ async function onFetch() {
     const jobId: string = data.jobId
     if (!jobId) throw new Error('服务未返回任务 ID')
 
-    // 轮询任务
     let title = '未命名音频'
     for (let i = 0; i < 300; i++) {
       await new Promise((r) => setTimeout(r, 800))
@@ -202,6 +271,7 @@ async function onFetch() {
 
 async function onFile(event: Event) {
   error.value = ''
+  hint.value = ''
   const input = event.target as HTMLInputElement
   const f = input.files?.[0]
   if (!f) return
@@ -219,6 +289,20 @@ async function onFile(event: Event) {
   input.value = ''
 }
 
+function clearSong() {
+  audioEl.value?.pause()
+  if (audioObjectUrl.value) URL.revokeObjectURL(audioObjectUrl.value)
+  audioObjectUrl.value = ''
+  result.value = null
+  songTitle.value = ''
+  playhead.value = 0
+  withPlayback.value = false
+  setTimeProvider(null)
+  hint.value = ''
+  error.value = ''
+  reset() // 清掉上一轮测量曲线，回到纯测量态
+}
+
 function onPlayToggle() {
   const el = audioEl.value
   if (!el || !audioObjectUrl.value) return
@@ -226,39 +310,19 @@ function onPlayToggle() {
   else el.pause()
 }
 
-async function onFollowToggle() {
-  if (active.value) {
-    stopMic()
+function onRecordToggle() {
+  if (!isRecording.value) {
+    stopPlayback()
+    playingMidi.value = null
+    error.value = ''
+    if (withPlayback.value && audioEl.value) {
+      try { void audioEl.value.play() } catch { /* 用户可手动播 */ }
+    }
+  } else {
     audioEl.value?.pause()
-    return
   }
-  error.value = ''
-  if (!hasResult.value) { error.value = '请先完成第一步分析。'; return }
-  clearMic()
-  if (withPlayback.value && audioEl.value) {
-    audioEl.value.currentTime = 0
-    try { await audioEl.value.play() } catch { /* 用户可手动播 */ }
-  }
-  singStartAt = performance.now()
-  const timeProvider = () =>
-    withPlayback.value && audioEl.value
-      ? audioEl.value.currentTime
-      : (performance.now() - singStartAt) / 1000
-  await startMic(timeProvider)
-  if (!active.value && micError.value) error.value = micError.value
+  toggle()
 }
-
-// 播放头 + 跟唱曲线重绘驱动
-function tick() {
-  if (audioEl.value && !audioEl.value.paused) playhead.value = audioEl.value.currentTime
-  else if (active.value && !withPlayback.value) playhead.value = (performance.now() - singStartAt) / 1000
-  if (active.value) {
-    followVersion.value++
-    if (!withPlayback.value && result.value && playhead.value > result.value.duration) stopMic()
-  }
-  raf = requestAnimationFrame(tick)
-}
-onMounted(() => { raf = requestAnimationFrame(tick) })
 
 function onDownloadCsv() {
   if (!result.value) return
@@ -269,29 +333,42 @@ function onDownloadCsv() {
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
 }
-
-const ZOOMS = [1, 2, 4, 8]
 </script>
 
 <template>
   <div class="app">
-    <header class="head">
-      <div class="brand"><span class="logo">♪</span> 跟唱音准台</div>
-      <div class="steps">
-        <span :class="['step', { on: hasResult }]">① 获取音乐 · 识别 MIDI 块</span>
-        <span class="step-sep">→</span>
-        <span :class="['step', { on: active || points.length }]">② 麦克风跟唱 · 曲线对比</span>
+    <section class="current-pitch">
+      <div class="pitch-main">
+        <p class="note-name">{{ noteName }}</p>
+        <p class="status-line" :class="{ recording: isRecording }">
+          <span class="status-dot"></span>{{ statusText }}
+        </p>
       </div>
-    </header>
+      <button class="btn add-song" type="button" :class="{ on: songOpen }" @click="songOpen = !songOpen; error = ''">
+        <span class="plus">＋</span>{{ hasSong ? '更换歌曲' : '添加歌曲 / B 站链接' }}
+      </button>
+    </section>
 
-    <!-- 第一步 -->
-    <section class="panel">
-      <div class="panel-title">第一步 · 获取音乐并识别音高</div>
+    <p v-if="errorMessage || error" class="error-text">{{ errorMessage || error }}</p>
+    <p v-else-if="hint" class="hint-text">{{ hint }}</p>
+
+    <!-- 可选的添加歌曲入口：不点就完全是一台普通测音高仪 -->
+    <section v-if="songOpen" class="add-panel">
+      <div class="panel-title">添加歌曲（可选）· 音高块会作为背景叠在图表上</div>
       <div class="row">
         <input v-model="url" class="input" type="text" placeholder="粘贴 B 站视频链接（BV / av / b23.tv）" @keyup.enter="onFetch" />
         <button class="btn primary" type="button" :disabled="busy" @click="onFetch">
           {{ busy ? '处理中…' : '获取并分析' }}
         </button>
+      </div>
+      <div class="row or-row">
+        <span class="or">或</span>
+        <input ref="fileInput" class="file" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg" @change="onFile" />
+        <span class="tip">上传本地音频</span>
+      </div>
+      <div v-if="busy" class="progress">
+        <div class="progress-track"><div class="progress-fill" :style="{ width: `${Math.round(progress * 100)}%` }" /></div>
+        <span class="progress-text">{{ progressText }}</span>
       </div>
       <details class="advanced">
         <summary>高级设置（一般无需填写）</summary>
@@ -303,62 +380,75 @@ const ZOOMS = [1, 2, 4, 8]
           <button class="btn ghost" type="button" @click="saveApiBase">保存</button>
         </div>
       </details>
-      <div class="row or-row">
-        <span class="or">或</span>
-        <input ref="fileInput" class="file" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg" @change="onFile" />
-        <span class="tip">直接上传本地音频（无需下载服务，识别也在浏览器完成）</span>
-      </div>
-      <div v-if="busy" class="progress">
-        <div class="progress-track"><div class="progress-fill" :style="{ width: `${Math.round(progress * 100)}%` }" /></div>
-        <span class="progress-text">{{ progressText }}</span>
-      </div>
-      <p v-if="error" class="msg error">{{ error }}</p>
-      <p v-else-if="hint" class="msg hint">{{ hint }}</p>
     </section>
 
-    <!-- 结果 -->
-    <template v-if="hasResult && result">
-      <section class="stats">
-        <div class="stat"><span class="stat-label">曲目</span><strong class="stat-value small">{{ songTitle || '—' }}</strong></div>
-        <div class="stat"><span class="stat-label">音符块</span><strong class="stat-value">{{ result.notes.length }}</strong></div>
-        <div class="stat"><span class="stat-label">音域 P5–P95</span><strong class="stat-value small">{{ rangeLabel }}</strong></div>
-        <div class="stat"><span class="stat-label">平均音</span><strong class="stat-value accent">{{ meanLabel }}</strong></div>
-        <div class="stat"><span class="stat-label">时长</span><strong class="stat-value small">{{ Math.round(result.duration) }}s</strong></div>
-      </section>
-
-      <section class="chart-card">
-        <div class="card-head">
-          <h2>MIDI 音高块 <span class="legend"><i class="dot pink" />原唱 <i class="dot cyan" />跟唱 <i class="dash" />平均音</span></h2>
-          <div class="zoom-group">
-            <button v-for="z in ZOOMS" :key="z" class="zoom" :class="{ on: zoom === z }" type="button" @click="zoom = z">{{ z }}×</button>
-          </div>
+    <section class="chart-card">
+      <div class="card-head">
+        <h2>音高 <span v-if="hasSong" class="legend"><i class="dot pink" />原唱 MIDI 背景 <i class="line" />我的音高 <i class="dash" />平均音</span></h2>
+        <span v-if="hasSong" class="song-chip" :title="songTitle">♪ {{ songTitle }}</span>
+      </div>
+      <div ref="chartScroll" class="chart-body">
+        <div class="chart-inner" :style="{ height: chartInnerHeight }">
+          <NoteScale :current-midi="currentMidi" :playing-midi="playingMidi" @select="onSelectNote" />
+          <PitchChart
+            :samples="samples"
+            :sample-version="sampleVersion"
+            :duration-sec="durationSec"
+            :recording="isRecording"
+            :result="result"
+            :playhead="playhead"
+            :has-song="hasSong"
+            :overview="overview"
+          />
+          <NoteScale :current-midi="currentMidi" :playing-midi="playingMidi" @select="onSelectNote" />
         </div>
-        <PitchRoll :result="result" :follow-points="points" :follow-version="followVersion" :playhead="playhead" :zoom="zoom" />
-      </section>
+      </div>
+      <div class="chart-footer">A4 = 440 Hz · 仅本机分析 · 点击两侧音名可听标准音</div>
+    </section>
 
-      <!-- 第二步 -->
-      <section class="panel">
-        <div class="panel-title">第二步 · 麦克风跟唱，看曲线与原唱是否贴合</div>
-        <div class="controls">
-          <button class="btn ghost" type="button" @click="onPlayToggle">▶ / ⏸ 试听原曲</button>
-          <label class="check"><input v-model="withPlayback" type="checkbox" :disabled="active" /> 跟唱时播放原曲（建议戴耳机）</label>
-          <button class="btn primary" :class="{ active }" type="button" @click="onFollowToggle">
-            {{ active ? '停止跟唱' : '🎤 开始跟唱' }}
-          </button>
-        </div>
-        <audio ref="audioEl" class="audio" controls preload="metadata" />
-        <div class="sub-stats">
-          <span>跟唱采样：<b>{{ points.length }}</b></span>
-          <span>我的平均音：<b class="cyan-text">{{ followMeanLabel }}</b></span>
-          <span>原唱平均音：<b class="accent-text">{{ meanLabel }}</b></span>
-          <button class="btn ghost small" type="button" :disabled="!points.length" @click="clearMic(); followVersion++">清除我的曲线</button>
-          <button class="btn ghost small" type="button" @click="onDownloadCsv">下载音符表 CSV</button>
-        </div>
-        <p v-if="micError" class="msg error">{{ micError }}</p>
-        <p class="msg hint">粉块是识别出的原唱音符（含平均音虚线），青线是麦克风实时音高；横轴时间对齐，自己看贴合程度即可。</p>
-      </section>
-    </template>
+    <!-- 歌曲信息条：有歌曲才出现，不打断测量 -->
+    <section v-if="hasSong && result" class="song-bar">
+      <div class="song-stats">
+        <span>音符块 <b>{{ result.notes.length }}</b></span>
+        <span>原唱音域 <b>{{ rangeLabel }}</b></span>
+        <span>平均音 <b class="accent-text">{{ meanLabel }}</b></span>
+        <span>时长 <b>{{ Math.round(result.duration) }}s</b></span>
+      </div>
+      <div class="song-actions">
+        <button class="btn ghost small" type="button" @click="onPlayToggle">▶ / ⏸ 试听原曲</button>
+        <label class="check"><input v-model="withPlayback" type="checkbox" :disabled="isRecording" /> 跟唱时播放原曲（建议戴耳机）</label>
+        <button class="btn ghost small" type="button" @click="onDownloadCsv">下载音符表</button>
+        <button class="btn ghost small danger" type="button" @click="clearSong">清除歌曲</button>
+      </div>
+      <audio ref="audioEl" class="audio" controls preload="metadata" />
+    </section>
 
-    <footer class="foot">下载服务已内置 · 识别与跟唱全部在浏览器完成 · 零模型零依赖安装</footer>
+    <StatsBar :duration-sec="durationSec" :min-midi="minMidi" :max-midi="maxMidi" />
+
+    <div class="controls">
+      <button type="button" class="reset-button" @click="reset">重置</button>
+      <div class="record-control">
+        <button
+          type="button"
+          class="record-button"
+          :class="{ recording: isRecording }"
+          :disabled="state === 'requesting'"
+          :aria-label="buttonText"
+          @click="onRecordToggle"
+        >
+          <svg v-if="!isRecording" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="2" width="6" height="12" rx="3" />
+            <path d="M5 10v1a7 7 0 0 0 14 0v-1" />
+            <line x1="12" y1="18" x2="12" y2="22" />
+          </svg>
+          <span v-else class="stop-icon"></span>
+        </button>
+        <span class="record-label">{{ buttonText }}</span>
+      </div>
+      <button v-if="wavBlob && state === 'stopped'" type="button" class="download-button" @click="downloadWav">下载录音</button>
+      <div v-else></div>
+    </div>
+
+    <footer class="foot">识别与跟唱全部在浏览器完成 · 歌曲只是可选背景</footer>
   </div>
 </template>
