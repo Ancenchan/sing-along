@@ -197,6 +197,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .tool.follow { font-size: 10px; font-weight: 600; color: var(--muted); }
 .tool.follow.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tool.start { font-size: 10px; font-weight: 700; color: var(--accent-deep); background: rgba(239, 95, 151, 0.08); }
+.tool.start.on { background: #2e9e6b; border-color: #2e9e6b; color: #fff; }
+.tool:disabled { opacity: 0.45; cursor: not-allowed; }
+.tool.clear { font-size: 15px; color: var(--error); background: rgba(225, 78, 90, 0.08); border-color: transparent; min-width: 22px; }
 .zoom-label { font-size: 10px; color: var(--muted); min-width: 34px; text-align: center; font-variant-numeric: tabular-nums; }
 .chart-body {
   flex: 1;

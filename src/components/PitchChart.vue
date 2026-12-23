@@ -20,9 +20,14 @@ const props = defineProps<{
   result: AnalysisResult | null
   playhead: number
   hasSong: boolean
+  /** 起唱点：录音曲线从这里开始与原曲背景对齐 */
+  startAt: number
 }>()
 
-const emit = defineEmits<{ 'view-change': [pps: number, follow: boolean] }>()
+const emit = defineEmits<{
+  'view-change': [pps: number, follow: boolean]
+  'anchor-change': [t: number]
+}>()
 
 const DEFAULT_PPS = 90
 const MIN_PPS = 24
@@ -36,7 +41,9 @@ const follow = ref(true)
 const viewWidth = ref(300)
 let observer: ResizeObserver | null = null
 let bodyScroll: HTMLElement | null = null
-let programmaticUntil = 0
+let expectedLeft: number | null = null
+let anchorRaf = 0
+let dragMoved = false
 let drag: { x: number; left: number; id: number } | null = null
 const pointers = new Map<number, number>()
 let pinch: { dist: number; pps: number } | null = null
@@ -50,7 +57,21 @@ const totalDuration = computed(() => {
 const trackWidth = computed(() => Math.round(totalDuration.value * pxPerSec.value))
 const maxScroll = computed(() => Math.max(0, trackWidth.value - viewWidth.value))
 
-function emitView() { emit('view-change', pxPerSec.value, follow.value) }
+function emitView() { emit('view-change', pxPerSec.value, follow.value); emitAnchor() }
+
+/** 视野左侧 28% 处即「当前位置」，拖动/缩放/滚动时回报给上层 */
+function currentAnchor(): number {
+  const box = scroller.value
+  if (!box) return 0
+  return Math.max(0, (box.scrollLeft + viewWidth.value * 0.28) / pxPerSec.value)
+}
+function emitAnchor() {
+  if (anchorRaf) return
+  anchorRaf = requestAnimationFrame(() => {
+    anchorRaf = 0
+    emit('anchor-change', currentAnchor())
+  })
+}
 
 onMounted(() => {
   if (scroller.value) {
@@ -65,7 +86,7 @@ onMounted(() => {
   emitView()
 })
 watch(
-  () => [props.sampleVersion, props.result, props.playhead, props.hasSong, props.durationSec, props.recording],
+  () => [props.sampleVersion, props.result, props.playhead, props.hasSong, props.durationSec, props.recording, props.startAt],
   render,
 )
 watch([trackWidth, viewWidth], () => nextTick(draw))
@@ -82,12 +103,14 @@ watch(() => props.result, (r) => {
       if (notes[i + 1].start - notes[i].start < 3) { first = notes[i].start; break }
     }
     applyScroll(Math.max(0, first * pxPerSec.value - viewWidth.value * 0.28))
+    emitAnchor()
     draw()
   })
 })
 onBeforeUnmount(() => {
   observer?.disconnect()
   bodyScroll?.removeEventListener('scroll', draw)
+  if (anchorRaf) cancelAnimationFrame(anchorRaf)
 })
 
 function measure() {
@@ -99,20 +122,22 @@ function applyScroll(v: number, byUser = false) {
   const box = scroller.value
   if (!box) return
   const target = Math.max(0, Math.min(maxScroll.value, v))
-  if (Math.abs(box.scrollLeft - target) >= 0.5) {
-    programmaticUntil = performance.now() + 150
-    box.scrollLeft = target
-  }
+  expectedLeft = target
+  if (Math.abs(box.scrollLeft - target) >= 0.5) box.scrollLeft = target
   if (byUser && follow.value) { follow.value = false; emitView() }
   draw()
 }
 
 function onScroll() {
-  // 触屏原生惯性滚动：非程序触发时视为用户操作
-  if (drag === null && performance.now() > programmaticUntil && follow.value) {
+  // 触屏原生惯性滚动：滚动位置偏离程序设定值时才视为用户主动拖动
+  const box = scroller.value
+  const byUser = drag === null && (expectedLeft === null
+    || (box != null && Math.abs(box.scrollLeft - expectedLeft) > 1))
+  if (byUser && follow.value) {
     follow.value = false
     emitView()
   }
+  emitAnchor()
   draw()
 }
 
@@ -139,6 +164,7 @@ function setScale(next: number, focusRatio = 0.5) {
   nextTick(() => {
     measure()
     applyScroll(centerTime * pps - focusRatio * viewWidth.value)
+    emitAnchor()
     draw()
   })
 }
@@ -155,7 +181,13 @@ function toggleFollow() {
   emitView()
   if (follow.value) render()
 }
-defineExpose({ zoomIn, zoomOut, resetView, toggleFollow })
+/** 把某个时间点放到游标（视野左侧 28%）处 */
+function scrollToTime(t: number) {
+  applyScroll(t * pxPerSec.value - viewWidth.value * 0.28)
+  emitAnchor()
+  draw()
+}
+defineExpose({ zoomIn, zoomOut, resetView, toggleFollow, scrollToTime })
 
 function onWheel(e: WheelEvent) {
   if (!(e.ctrlKey || e.metaKey)) return
@@ -172,11 +204,23 @@ function onPointerDown(e: PointerEvent) {
   const box = scroller.value
   if (!box) return
   drag = { x: e.clientX, left: box.scrollLeft, id: e.pointerId }
+  dragMoved = false
   box.setPointerCapture(e.pointerId)
   box.classList.add('dragging')
 }
 function onPointerMove(e: PointerEvent) {
-  if (drag && e.pointerId === drag.id) applyScroll(drag.left - (e.clientX - drag.x), true)
+  if (!drag || e.pointerId !== drag.id) return
+  if (Math.abs(e.clientX - drag.x) > 4) dragMoved = true
+  applyScroll(drag.left - (e.clientX - drag.x), true)
+}
+/** 轻点图表：把点击处的时间移到游标上，方便精确选起唱点 */
+function onClick(e: MouseEvent) {
+  if (dragMoved) { dragMoved = false; return }
+  const box = scroller.value
+  if (!box) return
+  const x = e.clientX - box.getBoundingClientRect().left + box.scrollLeft
+  applyScroll(x - viewWidth.value * 0.28, true)
+  emitAnchor()
 }
 function onPointerUp(e: PointerEvent) {
   if (drag && e.pointerId === drag.id) {
@@ -412,16 +456,42 @@ function draw() {
     }
   }
 
-  // 播放头（有歌曲且在播放时）
-  if (props.hasSong && props.playhead > 0) {
-    const px = xForTime(props.playhead)
-    if (px >= 0 && px <= width) {
-      ctx.strokeStyle = 'rgba(34, 211, 238, 0.95)'
-      ctx.lineWidth = 1.5
+  // 当前位置游标：固定在视野左侧 28%，自动跟随时就是播放头
+  const cursorX = width * 0.28
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.95)'
+  ctx.lineWidth = 1.5
+  ctx.beginPath()
+  ctx.moveTo(cursorX, 0)
+  ctx.lineTo(cursorX, height)
+  ctx.stroke()
+  ctx.fillStyle = '#22d3ee'
+  ctx.beginPath()
+  ctx.moveTo(cursorX - 5, labelY - 2)
+  ctx.lineTo(cursorX + 5, labelY - 2)
+  ctx.lineTo(cursorX, labelY + 5)
+  ctx.closePath()
+  ctx.fill()
+
+  // 起唱点：绿色竖线 + 标签
+  if (props.hasSong && props.startAt > 0) {
+    const sx = xForTime(props.startAt)
+    if (sx >= -20 && sx <= width + 20) {
+      ctx.strokeStyle = 'rgba(46, 158, 107, 0.9)'
+      ctx.lineWidth = 2
       ctx.beginPath()
-      ctx.moveTo(px, 0)
-      ctx.lineTo(px, height)
+      ctx.moveTo(sx, 0)
+      ctx.lineTo(sx, height)
       ctx.stroke()
+      const text = `起唱 ${props.startAt.toFixed(1)}s`
+      ctx.font = 'bold 10px system-ui, sans-serif'
+      const tw = ctx.measureText(text).width
+      const tx = Math.min(width - tw - 6, Math.max(6, sx + 4))
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.82)'
+      ctx.fillRect(tx - 3, labelY + 15, tw + 6, 14)
+      ctx.fillStyle = '#2e9e6b'
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'top'
+      ctx.fillText(text, tx, labelY + 17)
     }
   }
 }
@@ -432,6 +502,7 @@ function draw() {
     ref="scroller"
     class="chart-scroll-x"
     @scroll.passive="onScroll"
+    @click="onClick"
     @wheel="onWheel"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"

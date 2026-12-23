@@ -53,10 +53,15 @@ const noteName = computed(() => (currentMidi.value === null ? '--' : midiToNoteN
 const chartRef = ref<InstanceType<typeof PitchChart> | null>(null)
 const zoomPercent = ref(100)
 const following = ref(true)
+const anchorTime = ref(0)
+const startAt = ref(0)
+const anchorLabel = computed(() => anchorTime.value.toFixed(1))
+const startLabel = computed(() => startAt.value.toFixed(1))
 function onViewChange(pps: number, follow: boolean) {
   zoomPercent.value = Math.round((pps / 90) * 100)
   following.value = follow
 }
+function onAnchorChange(t: number) { anchorTime.value = t }
 const meanLabel = computed(() => (result.value?.meanMidi != null ? midiToNoteName(result.value.meanMidi) : '—'))
 const rangeLabel = computed(() => {
   const r = result.value
@@ -110,17 +115,57 @@ watch([currentMidi, playingMidi], () => {
   }
 })
 
-/** 曲线时间戳对齐到原曲播放进度（仅在跟唱播放原曲时） */
+/** 样本时间戳对齐到时间轴：播放原曲用播放进度，否则用「起唱点 + 录音时长」 */
 function syncTimeProvider() {
-  setTimeProvider(withPlayback.value && hasSong.value
-    ? () => audioEl.value?.currentTime ?? 0
-    : null)
+  if (withPlayback.value && hasSong.value) {
+    // 原曲没真正播起来时仍按「起唱点 + 录音时长」走，避免曲线挤在一个点上
+    setTimeProvider(() => {
+      const el = audioEl.value
+      return el && !el.paused ? el.currentTime : startAt.value + durationSec.value
+    })
+  } else if (hasSong.value) {
+    setTimeProvider(() => startAt.value + durationSec.value)
+  } else {
+    setTimeProvider(null)
+  }
 }
-watch(withPlayback, syncTimeProvider)
+watch([withPlayback, hasSong], syncTimeProvider)
+
+function clampStart(t: number) {
+  return Math.max(0, Math.min(t, result.value?.duration ?? t))
+}
+/** 把当前游标位置设为起唱点：曲线与试听都从这里开始 */
+function setStartHere() {
+  if (!hasSong.value) return
+  // 换起点等于重唱一遍，清掉上一轮曲线/计时，游标才不会停在旧进度上
+  if (!isRecording.value) reset()
+  startAt.value = clampStart(anchorTime.value)
+  if (audioEl.value) {
+    try { audioEl.value.currentTime = startAt.value } catch { /* 元数据未就绪时忽略 */ }
+  }
+  if (!following.value) chartRef.value?.toggleFollow()
+  chartRef.value?.scrollToTime(startAt.value)
+  hint.value = startAt.value > 0
+    ? `起唱点 ${startAt.value.toFixed(1)}s：从这段开始唱，曲线会对齐原曲背景`
+    : '已回到 0s 起唱'
+  syncTimeProvider()
+}
+function clearStart() {
+  startAt.value = 0
+  if (following.value) chartRef.value?.toggleFollow() // 暂停跟随，视图才不会被拉回上一轮进度
+  chartRef.value?.scrollToTime(0)
+  if (audioEl.value) {
+    try { audioEl.value.currentTime = 0 } catch { /* 元数据未就绪 */ }
+  }
+  hint.value = '已清除起唱点，从 0s 开始'
+  syncTimeProvider()
+}
 
 function tick() {
   const el = audioEl.value
-  const v = el && !el.paused ? el.currentTime : durationSec.value
+  const v = el && !el.paused
+    ? el.currentTime
+    : (hasSong.value ? startAt.value + durationSec.value : durationSec.value)
   // 节流：避免每帧都触发图表重绘
   if (Math.abs(v - playhead.value) > 0.05) playhead.value = v
   raf = requestAnimationFrame(tick)
@@ -202,6 +247,7 @@ function runAnalysis(pcm: Float32Array, sampleRate: number, duration: number) {
       progressText.value = msg.message
     } else if (msg.type === 'done') {
       result.value = msg.result
+      startAt.value = 0
       busy.value = false
       progress.value = 1
       progressText.value = `识别完成：${msg.result.notes.length} 个音符块`
@@ -311,6 +357,7 @@ function clearSong() {
   result.value = null
   songTitle.value = ''
   playhead.value = 0
+  startAt.value = 0
   withPlayback.value = false
   setTimeProvider(null)
   hint.value = ''
@@ -330,8 +377,17 @@ function onRecordToggle() {
     stopPlayback()
     playingMidi.value = null
     error.value = ''
-    if (withPlayback.value && audioEl.value) {
-      try { void audioEl.value.play() } catch { /* 用户可手动播 */ }
+    if (hasSong.value) {
+      // 拖到某处直接点录音，就把那儿当起唱点
+      if (startAt.value === 0 && !following.value) {
+        startAt.value = clampStart(anchorTime.value)
+        hint.value = `从 ${startAt.value.toFixed(1)}s 起唱`
+      }
+      syncTimeProvider()
+      if (withPlayback.value && audioEl.value) {
+        try { audioEl.value.currentTime = startAt.value } catch { /* 元数据未就绪 */ }
+        void audioEl.value.play().catch(() => { /* 用户可手动播 */ })
+      }
     }
   } else {
     audioEl.value?.pause()
@@ -403,12 +459,14 @@ function onDownloadCsv() {
         <span v-if="hasSong" class="song-chip" :title="songTitle">♪ {{ songTitle }}</span>
       </div>
       <div class="chart-toolbar">
-        <span class="tool-tip">← 左右拖动时间轴，放大看每个音 →</span>
+        <span class="tool-tip">当前 {{ anchorLabel }}s · 拖动选位置</span>
         <div class="tool-btns">
           <button class="tool" type="button" aria-label="缩小" @click="chartRef?.zoomOut()">－</button>
           <span class="zoom-label">{{ zoomPercent }}%</span>
           <button class="tool" type="button" aria-label="放大" @click="chartRef?.zoomIn()">＋</button>
           <button class="tool follow" type="button" :class="{ on: following }" @click="chartRef?.toggleFollow()">跟随</button>
+          <button class="tool start" type="button" :disabled="!hasSong" :class="{ on: startAt > 0 }" title="把当前位置设为起唱点" @click="setStartHere">从此起唱</button>
+          <button v-if="startAt > 0" class="tool clear" type="button" :title="`清除起唱点 ${startLabel}s`" @click="clearStart">×</button>
         </div>
       </div>
       <div ref="chartScroll" class="chart-body">
@@ -423,7 +481,9 @@ function onDownloadCsv() {
             :result="result"
             :playhead="playhead"
             :has-song="hasSong"
+            :start-at="startAt"
             @view-change="onViewChange"
+            @anchor-change="onAnchorChange"
           />
           <NoteScale :current-midi="currentMidi" :playing-midi="playingMidi" @select="onSelectNote" />
         </div>
