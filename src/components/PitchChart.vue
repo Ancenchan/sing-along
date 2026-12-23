@@ -90,8 +90,9 @@ watch(
   render,
 )
 watch([trackWidth, viewWidth], () => nextTick(draw))
-watch(() => props.result, (r) => {
-  if (!r) return
+// 只在「加载新歌曲」时重新定位视野；换调号只是同一首歌的背景偏移，别打断用户拖到的位置
+watch(() => props.result, (r, old) => {
+  if (!r || old != null) return
   follow.value = true
   emitView()
   nextTick(() => {

@@ -255,7 +255,25 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .accent-text { color: var(--accent) !important; }
 .song-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .check { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
-.audio { width: 100%; margin: 8px 0 0; height: 34px; }
+.audio { width: 100%; margin: 0; height: 34px; }
+.audio-wrap { margin: 6px 0 0; }
+
+/* 调号控件 */
+.key-control { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 9px; }
+.key-label { font-size: 11px; color: var(--muted); margin-right: 2px; }
+.key-btn {
+  width: 26px; height: 24px; line-height: 1; border-radius: 7px; border: 1px solid #f0d3e0;
+  background: #fff; color: #8a4a68; font-size: 15px; cursor: pointer; padding: 0;
+}
+.key-btn:disabled { opacity: .4; cursor: default; }
+.key-btn:active:not(:disabled) { background: #fce8f0; }
+.key-value {
+  min-width: 56px; text-align: center; font-size: 12px; font-weight: 700;
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.key-value.on { color: var(--accent); }
+.key-tip { font-size: 10px; color: var(--muted); }
+.key-chip { margin-left: 6px; color: var(--accent); font-weight: 700; }
 
 .stats-bar {
   display: flex;

@@ -12,6 +12,7 @@ import { usePitchSession } from './composables/usePitchSession'
 import { midiToNoteName, notesToCsv, type AnalysisResult } from './audio/notes'
 import { rowPositionForMidi, SCALE_ROW_COUNT, SCALE_ROW_HEIGHT } from './audio/scale'
 import { playNote, stopPlayback } from './audio/tonePlayer'
+import { attachPitchShift, isShiftReady, setTranspose } from './audio/pitchShift'
 import type { WorkerMessage } from './workers/analyze.worker'
 
 const API_KEY = 'sing-along.api-base'
@@ -35,6 +36,35 @@ const songTitle = ref('')
 const withPlayback = ref(false)
 const audioObjectUrl = ref('')
 const playhead = ref(0)
+/** 调号（半音）：只偏移原唱背景与试听音频，麦克风实测音高保持真实值 */
+const transpose = ref(0)
+const keyBusy = ref(false)
+const keyLabel = computed(() => transpose.value === 0
+  ? '原调'
+  : `${transpose.value > 0 ? '+' : '−'}${Math.abs(transpose.value)} key`)
+
+/** 降调后的识别结果：给图表背景、统计标签与音符表导出用，原始 result 保持不变 */
+const shiftedResult = computed<AnalysisResult | null>(() => {
+  const r = result.value
+  if (!r) return null
+  const k = transpose.value
+  if (k === 0) return r
+  const shift = (m: number | null) => (m == null ? null : m + k)
+  const ratio = Math.pow(2, k / 12)
+  return {
+    ...r,
+    midi: r.midi.map(shift),
+    notes: r.notes.map(n => ({
+      ...n,
+      midi: n.midi + k,
+      note: midiToNoteName(n.midi + k),
+      hz: Math.round(n.hz * ratio * 10) / 10,
+    })),
+    meanMidi: shift(r.meanMidi),
+    lowestMidi: shift(r.lowestMidi),
+    highestMidi: shift(r.highestMidi),
+  }
+})
 
 const {
   state, errorMessage, currentMidi, durationSec, minMidi, maxMidi,
@@ -62,9 +92,9 @@ function onViewChange(pps: number, follow: boolean) {
   following.value = follow
 }
 function onAnchorChange(t: number) { anchorTime.value = t }
-const meanLabel = computed(() => (result.value?.meanMidi != null ? midiToNoteName(result.value.meanMidi) : '—'))
+const meanLabel = computed(() => (shiftedResult.value?.meanMidi != null ? midiToNoteName(shiftedResult.value.meanMidi) : '—'))
 const rangeLabel = computed(() => {
-  const r = result.value
+  const r = shiftedResult.value
   if (!r || r.lowestMidi == null || r.highestMidi == null) return '—'
   return `${midiToNoteName(r.lowestMidi)} → ${midiToNoteName(r.highestMidi)}`
 })
@@ -98,8 +128,9 @@ function alignPitchView(midi: number | null = null) {
   const y = (rowPositionForMidi(midi ?? 64) + 0.5) * SCALE_ROW_HEIGHT
   box.scrollTop = Math.max(0, y - box.clientHeight / 2)
 }
-watch(result, (r) => {
-  if (r?.meanMidi != null) nextTick(() => requestAnimationFrame(() => alignPitchView(r.meanMidi)))
+// 加载歌曲或换调号后，把纵向视野对准当前调号的原唱平均音
+watch(() => shiftedResult.value?.meanMidi, (m) => {
+  if (m != null) nextTick(() => requestAnimationFrame(() => alignPitchView(m)))
 })
 
 // 视野跟随：当前音移出可视区中部时滚到中间
@@ -359,6 +390,7 @@ function clearSong() {
   playhead.value = 0
   startAt.value = 0
   withPlayback.value = false
+  if (transpose.value !== 0) { transpose.value = 0; setTranspose(0) }
   setTimeProvider(null)
   hint.value = ''
   error.value = ''
@@ -395,9 +427,36 @@ function onRecordToggle() {
   toggle()
 }
 
+/** 换调号：首次启用时懒加载变调链，之后运行中即时改 pitchScale，不打断播放 */
+async function changeKey(delta: number) {
+  const next = Math.max(-6, Math.min(6, transpose.value + delta))
+  const el = audioEl.value
+  if (next === transpose.value || !el || keyBusy.value) return
+  keyBusy.value = true
+  error.value = ''
+  try {
+    if (!isShiftReady()) {
+      hint.value = '正在启用实时变调…'
+      const worklet = await attachPitchShift(el, next)
+      worklet.port.postMessage({ type: 'transpose', semitones: next })
+    } else {
+      setTranspose(next)
+    }
+    transpose.value = next
+    hint.value = next === 0
+      ? '已回到原调'
+      : `已移调 ${Math.abs(next)} 个半音（${next < 0 ? '降' : '升'}）：背景与试听同步，节奏不变`
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err)
+    hint.value = ''
+  } finally {
+    keyBusy.value = false
+  }
+}
+
 function onDownloadCsv() {
-  if (!result.value) return
-  const blob = new Blob([notesToCsv(result.value.notes)], { type: 'text/csv;charset=utf-8' })
+  if (!shiftedResult.value) return
+  const blob = new Blob([notesToCsv(shiftedResult.value.notes)], { type: 'text/csv;charset=utf-8' })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
   a.download = `${(songTitle.value || 'pitch').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)}_notes.csv`
@@ -456,7 +515,7 @@ function onDownloadCsv() {
     <section class="chart-card">
       <div class="card-head">
         <h2>音高 <span v-if="hasSong" class="legend"><i class="dot pink" />原唱 MIDI 背景 <i class="line" />我的音高 <i class="dash" />平均音</span></h2>
-        <span v-if="hasSong" class="song-chip" :title="songTitle">♪ {{ songTitle }}</span>
+        <span v-if="hasSong" class="song-chip" :title="songTitle">♪ {{ songTitle }}<b v-if="transpose !== 0" class="key-chip">{{ keyLabel }}</b></span>
       </div>
       <div class="chart-toolbar">
         <span class="tool-tip">当前 {{ anchorLabel }}s · 拖动选位置</span>
@@ -478,7 +537,7 @@ function onDownloadCsv() {
             :sample-version="sampleVersion"
             :duration-sec="durationSec"
             :recording="isRecording"
-            :result="result"
+            :result="shiftedResult"
             :playhead="playhead"
             :has-song="hasSong"
             :start-at="startAt"
@@ -492,12 +551,19 @@ function onDownloadCsv() {
     </section>
 
     <!-- 歌曲信息条：有歌曲才出现，不打断测量 -->
-    <section v-if="hasSong && result" class="song-bar">
+    <section v-if="hasSong && shiftedResult" class="song-bar">
       <div class="song-stats">
-        <span>音符块 <b>{{ result.notes.length }}</b></span>
-        <span>原唱音域 <b>{{ rangeLabel }}</b></span>
+        <span>音符块 <b>{{ shiftedResult.notes.length }}</b></span>
+        <span>{{ transpose !== 0 ? '移调音域' : '原唱音域' }} <b>{{ rangeLabel }}</b></span>
         <span>平均音 <b class="accent-text">{{ meanLabel }}</b></span>
-        <span>时长 <b>{{ Math.round(result.duration) }}s</b></span>
+        <span>时长 <b>{{ Math.round(shiftedResult.duration) }}s</b></span>
+      </div>
+      <div class="key-control">
+        <span class="key-label">调号</span>
+        <button class="key-btn" type="button" :disabled="transpose <= -6 || keyBusy" @click="changeKey(-1)">－</button>
+        <span class="key-value" :class="{ on: transpose !== 0 }">{{ keyLabel }}</span>
+        <button class="key-btn" type="button" :disabled="transpose >= 6 || keyBusy" @click="changeKey(1)">＋</button>
+        <span class="key-tip">背景与试听同步移调，不变速</span>
       </div>
       <div class="song-actions">
         <button class="btn ghost small" type="button" @click="onPlayToggle">▶ / ⏸ 试听原曲</button>
@@ -505,8 +571,12 @@ function onDownloadCsv() {
         <button class="btn ghost small" type="button" @click="onDownloadCsv">下载音符表</button>
         <button class="btn ghost small danger" type="button" @click="clearSong">清除歌曲</button>
       </div>
-      <audio ref="audioEl" class="audio" controls preload="metadata" />
     </section>
+
+    <!-- 播放器常驻 DOM：切歌只换 src，变调链路不必重建 -->
+    <div v-show="hasSong" class="audio-wrap">
+      <audio ref="audioEl" class="audio" controls preload="metadata" />
+    </div>
 
     <StatsBar :duration-sec="durationSec" :min-midi="minMidi" :max-midi="maxMidi" />
 
@@ -534,6 +604,6 @@ function onDownloadCsv() {
       <div v-else></div>
     </div>
 
-    <footer class="foot">识别与跟唱全部在浏览器完成 · 歌曲只是可选背景</footer>
+    <footer class="foot">识别与跟唱全部在浏览器完成 · 歌曲只是可选背景 · 调号可实时升降，不变速</footer>
   </div>
 </template>
