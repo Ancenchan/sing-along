@@ -173,6 +173,31 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  flex-shrink: 0;
+}
+.tool-tip { font-size: 10px; color: var(--muted); white-space: nowrap; }
+.tool-btns { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.tool {
+  border: 1px solid #f6dbe6;
+  background: #fff;
+  color: var(--accent-deep);
+  border-radius: 8px;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.tool.follow { font-size: 10px; font-weight: 600; color: var(--muted); }
+.tool.follow.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.zoom-label { font-size: 10px; color: var(--muted); min-width: 34px; text-align: center; font-variant-numeric: tabular-nums; }
 .chart-body {
   flex: 1;
   min-height: 0;
@@ -183,6 +208,21 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .chart-body::-webkit-scrollbar { display: none; }
 .chart-inner { display: flex; gap: 4px; }
+/* 横向时间轴：长轨道 + 固定在可视区的画布，可拖动/缩放 */
+.chart-scroll-x {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+  scrollbar-width: none;
+  cursor: grab;
+}
+.chart-scroll-x::-webkit-scrollbar { display: none; }
+.chart-scroll-x.dragging { cursor: grabbing; }
+.chart-track { position: relative; }
+.chart-canvas { position: sticky; left: 0; top: 0; display: block; }
 .note-scale { display: flex; flex-direction: column; width: 42px; flex-shrink: 0; }
 .note-label {
   height: 24px;
@@ -203,8 +243,6 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .note-label.current { background: var(--accent); color: #fff; font-weight: 700; }
 .note-label.playing { border-color: var(--accent); color: var(--accent); animation: pulse 0.6s infinite; }
 .note-label.current.playing { color: #fff; border-color: transparent; }
-.pitch-chart { flex: 1; min-width: 0; position: relative; }
-.pitch-chart canvas { width: 100%; height: 100%; display: block; }
 .chart-footer { color: var(--muted); font-size: 10px; text-align: center; padding-top: 6px; flex-shrink: 0; }
 
 /* 歌曲信息条 */
@@ -309,4 +347,6 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .stat-value { font-size: 14px; }
   .note-scale { width: 38px; }
   .legend { display: block; margin: 4px 0 0; }
+  .tool-tip { display: none; }
+  .chart-toolbar { justify-content: flex-end; }
 }

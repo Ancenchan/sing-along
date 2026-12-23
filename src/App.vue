@@ -4,7 +4,7 @@
  * 可选的「添加歌曲」入口：分析出的 MIDI 音符块只作为图表背景叠上去，
  * 麦克风曲线照常画在前景，不需要走任何步骤流程。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PitchChart from './components/PitchChart.vue'
 import NoteScale from './components/NoteScale.vue'
 import StatsBar from './components/StatsBar.vue'
@@ -49,9 +49,14 @@ let worker: Worker | null = null
 let raf = 0
 
 const hasSong = computed(() => result.value != null)
-// 刚加载歌曲还没开唱时，先铺开整首歌的 MIDI 背景；一开唱就拉近到滚动窗口
-const overview = computed(() => hasSong.value && !isRecording.value && !withPlayback.value)
 const noteName = computed(() => (currentMidi.value === null ? '--' : midiToNoteName(currentMidi.value)))
+const chartRef = ref<InstanceType<typeof PitchChart> | null>(null)
+const zoomPercent = ref(100)
+const following = ref(true)
+function onViewChange(pps: number, follow: boolean) {
+  zoomPercent.value = Math.round((pps / 90) * 100)
+  following.value = follow
+}
 const meanLabel = computed(() => (result.value?.meanMidi != null ? midiToNoteName(result.value.meanMidi) : '—'))
 const rangeLabel = computed(() => {
   const r = result.value
@@ -72,14 +77,24 @@ const chartScroll = ref<HTMLDivElement | null>(null)
 
 onMounted(() => {
   apiBase.value = localStorage.getItem(API_KEY) || DEFAULT_API_BASE
-  const box = chartScroll.value
-  if (box) box.scrollTop = (box.scrollHeight - box.clientHeight) / 2
+  nextTick(() => requestAnimationFrame(() => alignPitchView()))
   raf = requestAnimationFrame(tick)
 })
 onBeforeUnmount(() => {
   worker?.terminate()
   if (raf) cancelAnimationFrame(raf)
   if (audioObjectUrl.value) URL.revokeObjectURL(audioObjectUrl.value)
+})
+
+/** 把纵向视野对准某个音高（默认 E4 人声区），别一打开就停在空荡荡的高音区 */
+function alignPitchView(midi: number | null = null) {
+  const box = chartScroll.value
+  if (!box || box.clientHeight <= 0) return
+  const y = (rowPositionForMidi(midi ?? 64) + 0.5) * SCALE_ROW_HEIGHT
+  box.scrollTop = Math.max(0, y - box.clientHeight / 2)
+}
+watch(result, (r) => {
+  if (r?.meanMidi != null) nextTick(() => requestAnimationFrame(() => alignPitchView(r.meanMidi)))
 })
 
 // 视野跟随：当前音移出可视区中部时滚到中间
@@ -387,10 +402,20 @@ function onDownloadCsv() {
         <h2>音高 <span v-if="hasSong" class="legend"><i class="dot pink" />原唱 MIDI 背景 <i class="line" />我的音高 <i class="dash" />平均音</span></h2>
         <span v-if="hasSong" class="song-chip" :title="songTitle">♪ {{ songTitle }}</span>
       </div>
+      <div class="chart-toolbar">
+        <span class="tool-tip">← 左右拖动时间轴，放大看每个音 →</span>
+        <div class="tool-btns">
+          <button class="tool" type="button" aria-label="缩小" @click="chartRef?.zoomOut()">－</button>
+          <span class="zoom-label">{{ zoomPercent }}%</span>
+          <button class="tool" type="button" aria-label="放大" @click="chartRef?.zoomIn()">＋</button>
+          <button class="tool follow" type="button" :class="{ on: following }" @click="chartRef?.toggleFollow()">跟随</button>
+        </div>
+      </div>
       <div ref="chartScroll" class="chart-body">
         <div class="chart-inner" :style="{ height: chartInnerHeight }">
           <NoteScale :current-midi="currentMidi" :playing-midi="playingMidi" @select="onSelectNote" />
           <PitchChart
+            ref="chartRef"
             :samples="samples"
             :sample-version="sampleVersion"
             :duration-sec="durationSec"
@@ -398,7 +423,7 @@ function onDownloadCsv() {
             :result="result"
             :playhead="playhead"
             :has-song="hasSong"
-            :overview="overview"
+            @view-change="onViewChange"
           />
           <NoteScale :current-midi="currentMidi" :playing-midi="playingMidi" @select="onSelectNote" />
         </div>
