@@ -8,6 +8,8 @@ export default defineConfig({
   plugins: [vue()],
   build: {
     outDir: 'docs',
-    emptyOutDir: true,
+    // 保留历史 assets：GitHub Pages 的 index.html 有 10 分钟缓存，
+    // 清空产物会让缓存旧 HTML 的设备加载到 404 的 JS/CSS，直接白屏。
+    emptyOutDir: false,
   },
 })
