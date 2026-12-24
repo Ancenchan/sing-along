@@ -62,7 +62,8 @@ async function createMicSource(): Promise<AudioSource> {
   })
   // 与钢琴标准音共用 AudioContext，避免移动端音频会话切换导致音量变小
   const ctx = getSharedContext()
-  await ctx.resume()
+  // 不要 await resume：iOS 上权限弹窗后用户手势已失效，resume() 可能长期挂起
+  if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
   const analyser = ctx.createAnalyser()
   analyser.fftSize = BUFFER_SIZE
   const micInput = ctx.createMediaStreamSource(stream)
@@ -76,6 +77,9 @@ async function createMicSource(): Promise<AudioSource> {
   micInput.connect(recorder)
   const silentSink = ctx.createGain()
   silentSink.gain.value = 0
+  // iOS 上未连到 destination 的 AnalyserNode 分支可能不渲染，导致取到全 0；
+  // 经零增益汇点接入既保证音频图被驱动，又不会把麦克风声音送回扬声器。
+  analyser.connect(silentSink)
   recorder.connect(silentSink)
   silentSink.connect(ctx.destination)
 
@@ -180,6 +184,9 @@ export function usePitchSession() {
     releaseSource()
     clearData()
     errorMessage.value = ''
+    // iOS 必须在用户点击的同步手势内解锁 AudioContext；await getUserMedia 之后手势已失效
+    const ctx = getSharedContext()
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
     state.value = 'requesting'
     try {
       source = await createMicSource()
